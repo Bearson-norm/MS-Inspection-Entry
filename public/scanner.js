@@ -10,8 +10,10 @@
   const checkpointField = document.querySelector('#checkpointField');
   const checkpointSelect = document.querySelector('#checkpointSelect');
   const CHECKPOINT_STORAGE_KEY = 'inspection_checkpoint_selection';
-  const CANVAS_MAX_WIDTH = 640;
-  const SCAN_INTERVAL_MS = 140;
+  const CANVAS_MAX_EDGE = 360;
+  const FRAME_INSET = 0.15;
+  const NATIVE_SCAN_INTERVAL_MS = 140;
+  const CANVAS_MIN_INTERVAL_MS = 90;
 
   let stream = null;
   let detector = null;
@@ -19,7 +21,9 @@
   let decodeCanvas = null;
   let decodeContext = null;
   let timer = null;
+  let frameCallbackId = null;
   let processing = false;
+  let lastDecodeAt = 0;
   let lastValue = '';
   let lastAt = 0;
   let activeCheckpoint = '';
@@ -51,22 +55,39 @@
     return null;
   }
 
+  function visibleVideoRect(sourceWidth, sourceHeight) {
+    const stage = video.getBoundingClientRect();
+    const stageAspect = stage.width > 0 && stage.height > 0 ? stage.width / stage.height : 4 / 3;
+    const videoAspect = sourceWidth / sourceHeight;
+    if (videoAspect > stageAspect) {
+      const visibleW = sourceHeight * stageAspect;
+      return { x: (sourceWidth - visibleW) / 2, y: 0, w: visibleW, h: sourceHeight };
+    }
+    const visibleH = sourceWidth / stageAspect;
+    return { x: 0, y: (sourceHeight - visibleH) / 2, w: sourceWidth, h: visibleH };
+  }
+
   function decodeFromVideoFrame() {
     const sourceWidth = video.videoWidth;
     const sourceHeight = video.videoHeight;
     if (!sourceWidth || !sourceHeight) return null;
 
-    const scale = Math.min(1, CANVAS_MAX_WIDTH / sourceWidth);
-    const width = Math.max(1, Math.round(sourceWidth * scale));
-    const height = Math.max(1, Math.round(sourceHeight * scale));
+    const visible = visibleVideoRect(sourceWidth, sourceHeight);
+    const cropX = visible.x + visible.w * FRAME_INSET;
+    const cropY = visible.y + visible.h * FRAME_INSET;
+    const cropW = Math.max(1, visible.w * (1 - FRAME_INSET * 2));
+    const cropH = Math.max(1, visible.h * (1 - FRAME_INSET * 2));
+    const scale = Math.min(1, CANVAS_MAX_EDGE / Math.max(cropW, cropH));
+    const width = Math.max(1, Math.round(cropW * scale));
+    const height = Math.max(1, Math.round(cropH * scale));
     const ctx = ensureDecodeCanvas();
     if (!ctx) return null;
 
-    decodeCanvas.width = width;
-    decodeCanvas.height = height;
-    ctx.drawImage(video, 0, 0, width, height);
+    if (decodeCanvas.width !== width) decodeCanvas.width = width;
+    if (decodeCanvas.height !== height) decodeCanvas.height = height;
+    ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, width, height);
     const imageData = ctx.getImageData(0, 0, width, height);
-    const result = window.jsQR(imageData.data, width, height);
+    const result = window.jsQR(imageData.data, width, height, { inversionAttempts: 'dontInvert' });
     return result?.data || null;
   }
 
@@ -79,9 +100,17 @@
     return null;
   }
 
-  const stopCamera = () => {
+  const cancelScheduledScan = () => {
     if (timer) clearTimeout(timer);
     timer = null;
+    if (frameCallbackId != null && typeof video.cancelVideoFrameCallback === 'function') {
+      video.cancelVideoFrameCallback(frameCallbackId);
+    }
+    frameCallbackId = null;
+  };
+
+  const stopCamera = () => {
+    cancelScheduledScan();
     if (stream) stream.getTracks().forEach((track) => track.stop());
     stream = null;
     video.srcObject = null;
@@ -91,10 +120,28 @@
     cameraButton.textContent = 'Aktifkan kamera';
   };
 
-  const schedule = () => { if (stream) timer = setTimeout(detect, SCAN_INTERVAL_MS); };
+  const schedule = () => {
+    if (!stream) return;
+    const wait = scanMode === 'canvas'
+      ? Math.max(0, CANVAS_MIN_INTERVAL_MS - (Date.now() - lastDecodeAt))
+      : NATIVE_SCAN_INTERVAL_MS;
+    if (scanMode === 'canvas' && typeof video.requestVideoFrameCallback === 'function') {
+      timer = setTimeout(() => {
+        timer = null;
+        if (!stream) return;
+        frameCallbackId = video.requestVideoFrameCallback(() => {
+          frameCallbackId = null;
+          detect();
+        });
+      }, wait);
+      return;
+    }
+    timer = setTimeout(detect, wait);
+  };
 
   async function detect() {
     if (!processing && scanMode && video.readyState >= 2) {
+      const started = Date.now();
       try {
         const value = await readScannedValue();
         if (value && !(value === lastValue && Date.now() - lastAt < 3000)) {
@@ -103,6 +150,7 @@
           await submitScan(value, 'camera');
         }
       } catch (_) {}
+      if (scanMode === 'canvas') lastDecodeAt = started;
     }
     schedule();
   }
@@ -134,8 +182,17 @@
       }
       stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: scanMode === 'canvas' ? 960 : 1280 },
+          height: { ideal: 720 },
+        },
       });
+      const track = stream.getVideoTracks()[0];
+      const focusModes = track?.getCapabilities?.().focusMode;
+      if (focusModes?.includes('continuous')) {
+        await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      }
       video.srcObject = stream;
       await video.play();
       placeholder.hidden = true;
